@@ -360,6 +360,13 @@ static String g_wifiPassword = "";  // WiFi password (set via BLE)
 static bool g_wifiEnabled = false;  // WiFi connection enabled flag
 static bool g_otaActive = false;    // OTA update in progress flag
 
+// WiFi reconnection state
+static bool g_wifiWasConnected = false;           // Track if WiFi was previously connected
+static uint32_t g_wifiDisconnectedAt = 0;         // Timestamp when WiFi was first detected as disconnected
+static uint32_t g_lastWifiReconnectAttempt = 0;   // Timestamp of last reconnection attempt
+static const uint32_t WIFI_RECONNECT_INTERVAL = 10000;   // Attempt reconnection every 10 seconds
+static const uint32_t WIFI_RESET_TIMEOUT = 5 * 60 * 1000; // Reset after 5 minutes of failed reconnection
+
 static std::string g_pendingScriptSource;
 static int g_pendingScriptSlot = -1;
 static String g_pendingScriptLabel;
@@ -415,6 +422,7 @@ static void saveWiFiCredentials();
 static void setupWiFi();
 static void setupOTA();
 static void handleOTA();
+static void handleWiFiReconnection();
 
 // Forward declaration for PatternLedDisplay
 class PatternLedDisplay;
@@ -1070,6 +1078,57 @@ public:
       }
     }
   }
+
+  /**
+   * @brief Displays a WiFi disconnection indicator pattern on the status LEDs.
+   *
+   * This function shows an alternating red pattern to indicate that WiFi is disconnected
+   * and the device is attempting to reconnect. The pattern blinks slowly to be noticeable
+   * but not distracting.
+   *
+   * @param blinkOn If true, shows the red indicator pattern; if false, dims the LEDs.
+   *                Toggle this based on a timer to create the blinking effect.
+   */
+  void indicateWiFiDisconnected(bool blinkOn)
+  {
+    if (blinkOn)
+    {
+      // Show alternating red LEDs to indicate WiFi disconnection
+      for (int i = 0; i < NUM_LEDS; i++)
+      {
+        if (i % 2 == 0)
+        {
+          leds[i] = CRGB::Red;
+        }
+        else
+        {
+          leds[i] = CRGB::Black;
+        }
+      }
+    }
+    else
+    {
+      // Show the inverse pattern (for blinking effect)
+      for (int i = 0; i < NUM_LEDS; i++)
+      {
+        if (i % 2 == 1)
+        {
+          leds[i] = CRGB::Red;
+        }
+        else
+        {
+          leds[i] = CRGB::Black;
+        }
+      }
+    }
+
+    // Apply brightness
+    for (int i = 0; i < NUM_LEDS; i++)
+    {
+      leds[i].nscale8(MAX_BRIGHTNESS);
+    }
+    // Note: FastLED.show() is called centrally in main loop for coordination
+  }
 };
 
 #pragma endregion LedDisplayClass
@@ -1610,7 +1669,9 @@ static void setupWiFi()
   }
 
   bleWiFiSetup.notifyWiFiStatus("Connecting...");
+  Serial.println("[WiFi] Connecting to " + g_wifiSSID);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);  // Enable ESP32's built-in auto-reconnect
   WiFi.begin(g_wifiSSID.c_str(), g_wifiPassword.c_str());
 
   // Wait up to 10 seconds for connection
@@ -1627,6 +1688,10 @@ static void setupWiFi()
     bleWiFiSetup.notifyWiFiStatus(msg);
     Serial.println("[WiFi] " + msg);
 
+    // Track connection state for reconnection logic
+    g_wifiWasConnected = true;
+    g_wifiDisconnectedAt = 0;  // Reset disconnection timer
+
     // Start HTTP server now that WiFi is connected
     httpConfig.begin(&configListener);
     httpConfig.notifyStatus("[WiFi] " + msg);
@@ -1636,11 +1701,11 @@ static void setupWiFi()
   }
   else
   {
-    String msg = "Connection failed";
+    String msg = "Connection failed - will retry";
     bleWiFiSetup.notifyWiFiStatus(msg);
     Serial.println("[WiFi] " + msg);
-    WiFi.disconnect(true);
-    g_wifiEnabled = false;
+    // Don't disable WiFi - allow reconnection attempts to continue
+    // The reconnection handler will reset after 5 minutes of failures
   }
 }
 
@@ -1703,6 +1768,84 @@ static void handleOTA()
   if (g_wifiEnabled && WiFi.status() == WL_CONNECTED)
   {
     ArduinoOTA.handle();
+  }
+}
+
+/**
+ * @brief Monitors WiFi connection and handles reconnection logic.
+ *
+ * This function is called in the main loop to:
+ * 1. Detect when WiFi connection is lost
+ * 2. Attempt periodic reconnection (every WIFI_RECONNECT_INTERVAL ms)
+ * 3. Reset the device if reconnection fails for WIFI_RESET_TIMEOUT ms (5 minutes)
+ * 4. Update LED status indicator when disconnected
+ *
+ * The function is non-blocking and uses timestamps to manage timing.
+ */
+static void handleWiFiReconnection()
+{
+  // Only monitor if WiFi is supposed to be enabled
+  if (!g_wifiEnabled || g_wifiSSID.length() == 0)
+  {
+    return;
+  }
+
+  uint32_t now = millis();
+  bool isConnected = (WiFi.status() == WL_CONNECTED);
+
+  if (isConnected)
+  {
+    // WiFi is connected
+    if (g_wifiDisconnectedAt != 0)
+    {
+      // We just reconnected after being disconnected
+      String msg = "Reconnected! IP: " + WiFi.localIP().toString();
+      Serial.println("[WiFi] " + msg);
+      bleWiFiSetup.notifyWiFiStatus(msg);
+      httpConfig.notifyStatus("[WiFi] " + msg);
+
+      g_wifiDisconnectedAt = 0;  // Reset disconnection timer
+      g_wifiWasConnected = true;
+    }
+  }
+  else
+  {
+    // WiFi is disconnected
+    if (g_wifiDisconnectedAt == 0)
+    {
+      // First detection of disconnection
+      g_wifiDisconnectedAt = now;
+      g_lastWifiReconnectAttempt = 0;  // Allow immediate reconnection attempt
+      Serial.println("[WiFi] Connection lost - attempting to reconnect...");
+      bleWiFiSetup.notifyWiFiStatus("Disconnected - reconnecting...");
+    }
+
+    // Check if we've exceeded the reset timeout (5 minutes)
+    if (now - g_wifiDisconnectedAt >= WIFI_RESET_TIMEOUT)
+    {
+      Serial.println("[WiFi] Reconnection timeout (5 min) - resetting device...");
+      bleWiFiSetup.notifyWiFiStatus("Reset: WiFi timeout");
+      delay(100);  // Allow message to be sent
+      ESP.restart();
+      return;  // Should never reach here
+    }
+
+    // Attempt reconnection at intervals
+    if (now - g_lastWifiReconnectAttempt >= WIFI_RECONNECT_INTERVAL)
+    {
+      g_lastWifiReconnectAttempt = now;
+
+      uint32_t elapsedSec = (now - g_wifiDisconnectedAt) / 1000;
+      Serial.printf("[WiFi] Reconnection attempt (%lu sec elapsed)...\n", elapsedSec);
+
+      // Try to reconnect - WiFi.reconnect() is non-blocking when autoReconnect is enabled
+      WiFi.disconnect();
+      WiFi.begin(g_wifiSSID.c_str(), g_wifiPassword.c_str());
+    }
+
+    // Update LED indicator to show disconnection (blinks every 500ms)
+    bool blinkOn = ((now / 500) % 2) == 0;
+    display.indicateWiFiDisconnected(blinkOn);
   }
 }
 
@@ -1800,6 +1943,7 @@ void loop()
   bleWiFiSetup.loop(); // service BLE WiFi setup events
   httpConfig.loop(); // service HTTP server events
   handleOTA(); // handle OTA update requests
+  handleWiFiReconnection(); // monitor WiFi connection and handle reconnection
   // (Removed LED direct, self-test, and scan debug handling)
 
   // Update pattern LED strip at ~50 FPS (every 20ms)
